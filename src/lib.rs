@@ -2,12 +2,16 @@ use std::{fs::File, io::{BufRead, BufReader, Lines}, path::{Path, PathBuf}};
 use reqwest::{Client, Method, Response};
 use tokio::io;
 
-pub enum AttackType {
+pub enum BruteType {
     Snipe,
     Cluster
 }
 
-pub async fn send_req(client: Client, url: &String, body: String, method: Method) -> io::Result<Option<Response>> {
+pub enum AttackType {
+    Form
+}
+
+pub async fn send_req(client: Client, url: &String, body: String, method: Method, attack_type: AttackType) -> io::Result<Option<Response>> {
     let res = match method {
         Method::GET => {
             client.get(url)
@@ -33,7 +37,7 @@ pub async fn send_req(client: Client, url: &String, body: String, method: Method
     Ok(None)
 }
 
-pub async fn send_reqs(client: Client, url: String, body: String, method: Method, wordlists: Vec<PathBuf>, attack_type: AttackType) -> Vec<Response> {
+pub async fn send_reqs(client: Client, url: String, body: String, method: Method, wordlists: Vec<PathBuf>, brute_type: BruteType, attack_type: AttackType) -> Vec<Response> {
     let mut responses = Vec::new();
     let mut lines = wordlists.iter().filter_map(|wordlist| {
         File::open(wordlist).ok().map(|file| {
@@ -46,17 +50,17 @@ pub async fn send_reqs(client: Client, url: String, body: String, method: Method
         match word {
             Some(word) => {
                 let mut body = body.clone();
-                match attack_type {
-                    AttackType::Snipe => {
+                match brute_type {
+                    BruteType::Snipe => {
                         body = body.replace("^USER^", word.as_str());
                         body = body.replace("^PASS^", word.as_str());
                     },
-                    AttackType::Cluster => {
+                    BruteType::Cluster => {
                         todo!()
                     }
                 }
 
-                let response = send_req(client.clone(), &url, body.clone(), method.clone()).await;
+                let response = send_req(client.clone(), &url, body.clone(), method.clone(), attack_type).await;
 
                 match response {
                     Ok(Some(response)) => {
