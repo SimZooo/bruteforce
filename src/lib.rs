@@ -1,82 +1,115 @@
-use std::{fs::File, io::{BufRead, BufReader, Lines}, path::{Path, PathBuf}};
-use reqwest::{Client, Method, Response};
-use tokio::io;
+use std::{str::FromStr, sync::{Arc, Mutex}};
+use futures::{StreamExt, stream::FuturesUnordered};
+use reqwest::{Client, Method, StatusCode};
+use tokio::{io::{self, AsyncWriteExt}, sync::Semaphore};
+use base64::prelude::*;
 
-pub enum BruteType {
-    Snipe,
-    Cluster
-}
-
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AttackType {
-    Form
+    Form,
+    Basic
+}
+impl FromStr for AttackType {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let lower = s.to_lowercase();
+        match lower.as_str() {
+            "form" => Ok(AttackType::Form),
+            "basic" => Ok(AttackType::Basic),
+            _ => {
+                Err(String::from("Invalid scan type"))
+            }
+        }
+    }
 }
 
-pub async fn send_req(client: Client, url: &String, body: String, method: Method, attack_type: AttackType) -> io::Result<Option<Response>> {
-    let res = match method {
+pub async fn send_req(client: Arc<Client>, url: &String, user: Arc<String>, pass: String, method: Method, attack_type: AttackType) -> anyhow::Result<Option<(String, String)>> {
+    let mut request;
+    match method {
         Method::GET => {
-            client.get(url)
-            .body(body)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .send().await
+            request = client.get(url);
         }, 
         Method::POST => {
-            client.post(url)
-            .body(body)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .send().await
+            request = client.post(url);
         },
         _ => {
-            return Err(io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid method given"))
+            return Err(anyhow::anyhow!("Invalid method given"))
         }
     };
 
-    if let Ok(res) = res {
-        return Ok(Some(res))
+    match attack_type {
+        AttackType::Form => {
+            let body = format!("username={}&password={}", user, pass);
+            request = request
+                .body(body)
+                .header("Content-Type", "application/x-www-form-urlencoded");
+        },
+        AttackType::Basic => {
+            let auth_header = BASE64_STANDARD.encode(format!("{}:{}", user, pass));
+            request = request.header("Authorization", format!("Basic {}", auth_header));
+        }
+    }
+
+    let res = request.send().await?;
+    let status = res.status();
+    
+    if status.is_success() || status.is_redirection() {
+        return Ok(Some((user.to_string(), pass)))
     }
 
     Ok(None)
 }
 
-pub async fn send_reqs(client: Client, url: String, body: String, method: Method, wordlists: Vec<PathBuf>, brute_type: BruteType, attack_type: AttackType) -> Vec<Response> {
-    let mut responses = Vec::new();
-    let mut lines = wordlists.iter().filter_map(|wordlist| {
-        File::open(wordlist).ok().map(|file| {
-            BufReader::new(file).lines().filter_map(|w| w.ok())
-        })
-    }).collect::<Vec<_>>();
+pub async fn send_reqs(
+    client: Arc<Client>,
+    url: String,
+    method: Method,
+    users: Vec<String>,
+    passwords: Vec<String>,
+    attack_type: AttackType
+) -> Vec<(String, String)> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, String)>(4096);
+    let url = Arc::new(url);
+    let method = Arc::new(method);
 
-    loop {
-        let word = lines[0].next();
-        match word {
-            Some(word) => {
-                let mut body = body.clone();
-                match brute_type {
-                    BruteType::Snipe => {
-                        body = body.replace("^USER^", word.as_str());
-                        body = body.replace("^PASS^", word.as_str());
-                    },
-                    BruteType::Cluster => {
-                        todo!()
-                    }
+    let mut futures = FuturesUnordered::new();
+
+    for user in users {
+        let user = Arc::new(user);
+        for pass in passwords.iter() {
+            let client = client.clone();
+            let user = user.clone();
+            let url = url.clone();
+            let method = method.clone();
+            let tx = tx.clone();
+            let pass = pass.clone();
+
+            futures.push(async move {
+                let res = 
+                send_req(
+                    client, 
+                    &url, 
+                    user, 
+                    pass, 
+                    (*method).clone(), 
+                    attack_type
+                ).await;
+
+                if let Ok(Some(found)) = res {
+                    let _ = tx.send(found).await;
                 }
-
-                let response = send_req(client.clone(), &url, body.clone(), method.clone(), attack_type).await;
-
-                match response {
-                    Ok(Some(response)) => {
-                        responses.push(response);
-                    },
-                    Ok(None) => {},
-                    Err(e) => {
-                        eprintln!("{e}");
-                    }
-                }
-            },
-            None => {
-                break;
-            }
+            });
         }
     }
 
-    responses
+    drop(tx);
+
+    while futures.next().await.is_some() {}
+
+    let mut results = Vec::new();
+    while let Some(r) = rx.recv().await {
+        results.push(r);
+    }
+
+    results
 }
